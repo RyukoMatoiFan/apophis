@@ -1,0 +1,40 @@
+[model]
+name_or_path = "state-spaces/mamba-130m-hf"
+dtype = "float32"
+
+[training]
+mode = "full"
+num_epochs = 5
+batch_size = 4
+gradient_accumulation_steps = 4
+learning_rate = 5e-5
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 100
+lr_scheduler = "cosine"
+seed = 42
+
+[precision]
+mixed_precision = "no"
+fp32_params = false    # already fp32 via dtype
+gradient_checkpointing = false
+
+[dataset]
+name_or_path = "tatsu-lab/alpaca"
+text_field = "text"
+max_seq_length = 1024
+validation_split = 0.05
+
+[evaluation]
+eval_steps = 500
+
+[checkpointing]
+output_dir = "./output/mamba-130m-full"
+save_steps = 500
+save_total_limit = 2
+
+[logging]
+logging_steps = 10
+use_wandb = false
+use_tensorboard = true
+project_name = "apophis"

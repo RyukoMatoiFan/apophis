@@ -1,0 +1,44 @@
+[model]
+name_or_path = "state-spaces/mamba-130m-hf"
+dtype = "float32"
+
+[training]
+mode = "lora"
+num_epochs = 1
+batch_size = 1
+gradient_accumulation_steps = 1
+learning_rate = 2e-4
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 2
+lr_scheduler = "cosine"
+seed = 42
+
+[precision]
+mixed_precision = "no"
+fp32_params = false
+gradient_checkpointing = false
+
+[lora]
+rank = 8
+alpha = 16
+dropout = 0.0
+
+[dataset]
+name_or_path = "tatsu-lab/alpaca"
+text_field = "text"
+max_seq_length = 128
+validation_split = 0.05
+
+[evaluation]
+eval_steps = 0
+
+[checkpointing]
+output_dir = "./output/smoke-test"
+save_steps = 0
+save_total_limit = 1
+
+[logging]
+logging_steps = 5
+use_wandb = false
+use_tensorboard = false
