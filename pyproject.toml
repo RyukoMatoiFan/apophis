@@ -32,6 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dev = ["pytest"]
 cuda = ["mamba-ssm>=2.0.0", "causal-conv1d>=1.4.0"]
 wandb = ["wandb"]
 tensorboard = ["tensorboard"]
@@ -45,3 +46,7 @@ apophis-audit = "apophis.audit:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

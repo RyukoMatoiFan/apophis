@@ -5,11 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import torch
-from peft import PeftConfig, PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-from .model import DTYPE_MAP
+from .model import DTYPE_MAP, load_for_inference
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Output directory",
     )
+    parser.add_argument("--device-map", help="Transformers device map, e.g. auto, cpu or cuda")
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--dtype", choices=sorted(DTYPE_MAP), default="bfloat16")
     parser.add_argument(
         "--max-shard-size", default="5GB", help="Maximum safetensors shard size"
@@ -40,19 +38,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    from peft import PeftConfig
+
     adapter_config = PeftConfig.from_pretrained(args.adapter)
     base_name = args.base_model or adapter_config.base_model_name_or_path
     if not base_name:
         raise ValueError("--base-model is required because the adapter has no base model")
 
     print(f"Loading base model: {base_name}")
-    base_model = AutoModelForCausalLM.from_pretrained(
-        base_name,
-        torch_dtype=DTYPE_MAP[args.dtype],
-        trust_remote_code=True,
+    model, tokenizer = load_for_inference(
+        base_name, args.adapter, DTYPE_MAP[args.dtype], args.device_map, args.trust_remote_code
     )
-    print(f"Loading adapter: {args.adapter}")
-    model = PeftModel.from_pretrained(base_model, args.adapter)
     print("Merging adapter...")
     model = model.merge_and_unload()
 
@@ -63,7 +59,6 @@ def main() -> None:
         safe_serialization=True,
         max_shard_size=args.max_shard_size,
     )
-    tokenizer = AutoTokenizer.from_pretrained(base_name, trust_remote_code=True)
     tokenizer.save_pretrained(output_dir)
     print(f"Merged model saved to: {output_dir}")
 

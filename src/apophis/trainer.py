@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import time
 import math
+import time
 
 import torch
 from torch.utils.data import DataLoader
@@ -12,7 +12,7 @@ from transformers import get_scheduler
 
 from .checkpointing import load_checkpoint, save_checkpoint, save_final
 from .config import TrainConfig
-from .evaluation import compute_perplexity
+from .evaluation import compute_perplexity, forward_inputs
 from .logging_utils import TrainLogger
 from .utils import clean_memory, count_parameters, format_params
 
@@ -59,6 +59,7 @@ class MambaTrainer:
 
         self.logger = TrainLogger(cfg)
         self.global_step = 0
+        self.last_eval_step = None
         self.start_epoch = 0
         self.start_batch_index = 0
 
@@ -83,6 +84,21 @@ class MambaTrainer:
 
     def train(self) -> None:
         """Run the full training loop."""
+        try:
+            self._train()
+        finally:
+            self.logger.close()
+
+    def _evaluate(self):
+        if self.val_loader is None or self.last_eval_step == self.global_step:
+            return
+        ppl = compute_perplexity(self.model, self.val_loader, self.device,
+                                 use_amp=self.use_amp, amp_dtype=self.amp_dtype)
+        self.logger.log({"eval/perplexity": ppl}, self.global_step)
+        self.last_eval_step = self.global_step
+        print(f"Step {self.global_step}: perplexity = {ppl:.2f}")
+
+    def _train(self):
         cfg = self.cfg
 
         # Resume if requested
@@ -90,7 +106,7 @@ class MambaTrainer:
             self.start_epoch, self.start_batch_index, self.global_step = load_checkpoint(
                 self.model, self.optimizer, self.scheduler,
                 cfg.checkpointing.resume_from, self.is_lora,
-                load_model_weights=not self.is_lora,
+                load_model_weights=not self.is_lora, scaler=self.scaler,
             )
 
         self.model.train()
@@ -102,7 +118,7 @@ class MambaTrainer:
                 sampler.set_epoch(epoch)
 
             epoch_loss = 0.0
-            epoch_tokens = 0
+            window_loss = 0.0
             processed_batches = 0
             t0 = time.time()
 
@@ -116,8 +132,7 @@ class MambaTrainer:
                 if epoch == self.start_epoch and batch_idx < self.start_batch_index:
                     continue
 
-                input_ids = batch["input_ids"].to(self.device)
-                labels = batch["labels"].to(self.device)
+                inputs = forward_inputs(self.model, batch, self.device)
 
                 remainder = len(self.train_loader) % accum_steps
                 is_partial_tail = remainder and batch_idx >= len(self.train_loader) - remainder
@@ -128,14 +143,15 @@ class MambaTrainer:
                     dtype=self.amp_dtype,
                     enabled=self.use_amp,
                 ):
-                    outputs = self.model(input_ids=input_ids, labels=labels)
+                    outputs = self.model(**inputs)
                     loss = outputs.loss / loss_divisor
 
                 self.scaler.scale(loss).backward()
 
                 # Track loss
-                epoch_loss += outputs.loss.item()
-                epoch_tokens += (labels != -100).sum().item()
+                micro_loss = outputs.loss.item()
+                epoch_loss += micro_loss
+                window_loss += micro_loss
                 processed_batches += 1
 
                 # Optimizer step at accumulation boundary
@@ -149,40 +165,46 @@ class MambaTrainer:
                             cfg.training.max_grad_norm,
                         )
 
+                    mean_loss = window_loss / loss_divisor
+                    window_loss = 0.0
+                    scale_before = self.scaler.get_scale()
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                     self.optimizer.zero_grad()
+                    if self.scaler.get_scale() < scale_before:
+                        continue
                     self.scheduler.step()
                     self.global_step += 1
 
                     # Logging
-                    if self.global_step % cfg.logging.logging_steps == 0:
+                    if (cfg.logging.logging_steps > 0
+                            and self.global_step % cfg.logging.logging_steps == 0):
                         lr = self.scheduler.get_last_lr()[0]
                         avg_loss = epoch_loss / processed_batches
                         metrics = {
-                            "train/loss": outputs.loss.item(),
+                            "train/loss": mean_loss,
                             "train/avg_loss": avg_loss,
                             "train/lr": lr,
                             "train/epoch": epoch + (batch_idx + 1) / len(self.train_loader),
                         }
                         self.logger.log(metrics, self.global_step)
-                        progress.set_postfix(loss=f"{outputs.loss.item():.4f}", lr=f"{lr:.2e}")
+                        progress.set_postfix(loss=f"{mean_loss:.4f}", lr=f"{lr:.2e}")
 
                     # Evaluation
                     if (self.val_loader is not None
                             and cfg.evaluation.eval_steps > 0
                             and self.global_step % cfg.evaluation.eval_steps == 0):
-                        ppl = compute_perplexity(self.model, self.val_loader, self.device)
-                        self.logger.log({"eval/perplexity": ppl}, self.global_step)
-                        print(f"\n  Step {self.global_step}: perplexity = {ppl:.2f}")
-                        self.model.train()
+                        self._evaluate()
 
                     # Checkpointing
                     if (cfg.checkpointing.save_steps > 0
                             and self.global_step % cfg.checkpointing.save_steps == 0):
                         save_checkpoint(
                             self.model, self.optimizer, self.scheduler,
-                            epoch, batch_idx + 1, self.global_step, cfg, self.is_lora,
+                            epoch + 1 if is_last_batch else epoch,
+                            0 if is_last_batch else batch_idx + 1,
+                            self.global_step, cfg, self.is_lora,
+                            tokenizer=self.tokenizer, scaler=self.scaler,
                         )
 
             # End of epoch
@@ -190,17 +212,10 @@ class MambaTrainer:
             avg_loss = epoch_loss / max(processed_batches, 1)
             print(f"Epoch {epoch + 1} complete: avg_loss={avg_loss:.4f}, time={elapsed:.1f}s")
 
-            # Epoch-end evaluation
-            if self.val_loader is not None:
-                ppl = compute_perplexity(self.model, self.val_loader, self.device)
-                self.logger.log({"eval/perplexity": ppl}, self.global_step)
-                print(f"  Validation perplexity: {ppl:.2f}")
-                self.model.train()
-
+            self._evaluate()
             clean_memory()
             self.start_batch_index = 0
 
         # Save final model
         save_final(self.model, self.tokenizer, cfg, self.is_lora)
-        self.logger.close()
         print("Training complete.")

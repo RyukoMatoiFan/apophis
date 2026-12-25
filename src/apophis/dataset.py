@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
 import random
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
-from transformers import PreTrainedTokenizer
 
 from .config import TrainConfig
 
 
 class PackedDataset(Dataset):
-    """Pre-tokenized, packed dataset — fixed-length chunks with no padding waste."""
+    """Pre-tokenized fixed-length chunks with optional masks and document IDs."""
 
-    def __init__(self, token_ids: list[list[int]], seq_length: int):
+    def __init__(self, token_ids: list[list[int] | dict[str, list[int]]], seq_length: int):
         self.chunks = token_ids
         self.seq_length = seq_length
 
@@ -23,7 +23,11 @@ class PackedDataset(Dataset):
         return len(self.chunks)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        ids = torch.tensor(self.chunks[idx], dtype=torch.long)
+        chunk = self.chunks[idx]
+        if isinstance(chunk, dict):
+            return {key: torch.tensor(value, dtype=torch.int32 if key == "seq_idx" else torch.long)
+                    for key, value in chunk.items()}
+        ids = torch.tensor(chunk, dtype=torch.long)
         return {
             "input_ids": ids,
             "labels": ids.clone(),
@@ -50,78 +54,110 @@ class EpochRandomSampler(Sampler[int]):
         return len(self.data_source)
 
 
+def _rows(cfg: TrainConfig):
+    data = cfg.dataset
+    path = Path(data.name_or_path)
+    if not path.exists():
+        from datasets import load_dataset
+
+        yield from load_dataset(data.name_or_path, split=data.split)
+    elif path.is_dir() and any((path / f).exists() for f in ("state.json", "dataset_dict.json")):
+        from datasets import DatasetDict, load_from_disk
+
+        ds = load_from_disk(str(path))
+        yield from (ds[data.split] if isinstance(ds, DatasetDict) else ds)
+    else:
+        for file in sorted(path.iterdir()) if path.is_dir() else [path]:
+            if not file.is_file():
+                continue
+            if file.suffix.lower() == ".txt":
+                yield {data.text_field: file.read_text(encoding="utf-8")}
+            elif file.suffix.lower() == ".jsonl":
+                with file.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if line.strip():
+                            yield json.loads(line)
+
+
+def _examples(cfg: TrainConfig):
+    data = cfg.dataset
+    fields = (data.prompt_field, data.response_field) if data.prompt_field else (data.text_field,)
+    for row in _rows(cfg):
+        if isinstance(row, dict):
+            parts = tuple(row.get(field) for field in fields)
+            if all(isinstance(part, str) and part.strip() for part in parts):
+                yield parts
+
+
 def _load_raw_texts(cfg: TrainConfig) -> list[str]:
-    """Load raw text strings from HF dataset, JSONL, or plain text files."""
-    path = cfg.dataset.name_or_path
-    text_field = cfg.dataset.text_field
-
-    p = Path(path)
-    if p.exists():
-        if p.suffix == ".jsonl":
-            import json
-            texts = []
-            with open(p, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        obj = json.loads(line)
-                        texts.append(obj[text_field])
-            return texts
-        elif p.suffix == ".txt":
-            with open(p, "r", encoding="utf-8") as f:
-                return [f.read()]
-        elif p.is_dir():
-            # Directory of text files
-            texts = []
-            for txt_file in sorted(p.glob("*.txt")):
-                with open(txt_file, "r", encoding="utf-8") as f:
-                    texts.append(f.read())
-            return texts
-
-    # HuggingFace dataset
-    from datasets import load_dataset
-    ds = load_dataset(path, split=cfg.dataset.split)
-    return [row[text_field] for row in ds]
+    return ["".join(parts) for parts in _examples(cfg)]
 
 
-def _tokenize_and_pack(
-    texts: list[str],
-    tokenizer: PreTrainedTokenizer,
-    seq_length: int,
-) -> list[list[int]]:
-    """Tokenize all texts, concatenate, and chunk into fixed-length sequences."""
-    all_ids: list[int] = []
-    eos_id = tokenizer.eos_token_id
+def _chunks(examples, tokenizer, data):
+    """Keep token IDs, loss masks and document boundaries aligned across splits."""
+    size = data.max_seq_length
+    ids, labels, docs = [], [], []
+    for doc, parts in enumerate(examples):
+        tokens = []
+        targets = []
+        for i, part in enumerate(parts):
+            encoded = tokenizer.encode(part, add_special_tokens=False)
+            tokens.extend(encoded)
+            if data.mask_prompt_loss:
+                targets.extend([-100] * len(encoded) if i == 0 else encoded)
+        if tokenizer.eos_token_id is not None:
+            tokens.append(tokenizer.eos_token_id)
+            if data.mask_prompt_loss:
+                targets.append(tokenizer.eos_token_id)
+        if not data.mask_prompt_loss:
+            targets = tokens
 
-    for text in texts:
-        ids = tokenizer.encode(text, add_special_tokens=False)
-        all_ids.extend(ids)
-        if eos_id is not None:
-            all_ids.append(eos_id)
+        if not data.packing:
+            tokens, targets = tokens[:size], targets[:size]
+            pad = size - len(tokens)
+            if any(t != -100 for t in targets[1:]):
+                yield {"input_ids": [tokenizer.pad_token_id] * pad + tokens,
+                       "labels": [-100] * pad + targets,
+                       "attention_mask": [0] * pad + [1] * len(tokens)}
+            continue
 
-    # Chunk into seq_length pieces, discard trailing incomplete chunk
-    chunks = []
-    for i in range(0, len(all_ids) - seq_length + 1, seq_length):
-        chunks.append(all_ids[i : i + seq_length])
+        offset = 0
+        while offset < len(tokens):
+            count = min(size - len(ids), len(tokens) - offset)
+            ids.extend(tokens[offset:offset + count])
+            if data.mask_prompt_loss:
+                labels.extend(targets[offset:offset + count])
+            if data.use_seq_idx:
+                docs.extend([doc] * count)
+            offset += count
+            if len(ids) == size:
+                if not labels and not docs:
+                    yield ids
+                elif not labels or any(t != -100 for t in labels[1:]):
+                    chunk = {"input_ids": ids, "labels": labels or ids}
+                    if docs:
+                        chunk["seq_idx"] = [index - docs[0] for index in docs]
+                    yield chunk
+                ids, labels, docs = [], [], []
 
-    return chunks
+
+def _tokenize_and_pack(texts: list[str], tokenizer, seq_length: int) -> list[list[int]]:
+    from .config import DatasetConfig
+
+    examples = ((text,) for text in texts if isinstance(text, str) and text.strip())
+    return list(_chunks(examples, tokenizer, DatasetConfig(max_seq_length=seq_length)))
 
 
 def create_dataloaders(
     cfg: TrainConfig,
-    tokenizer: PreTrainedTokenizer,
+    tokenizer,
 ) -> tuple[DataLoader, DataLoader | None]:
     """Create train and optional validation DataLoaders.
 
     Returns (train_loader, val_loader). val_loader is None if validation_split <= 0.
     """
     print(f"Loading dataset: {cfg.dataset.name_or_path}")
-    texts = _load_raw_texts(cfg)
-    print(f"  Raw samples: {len(texts)}")
-
-    chunks = _tokenize_and_pack(texts, tokenizer, cfg.dataset.max_seq_length)
-    print(f"  Packed chunks (seq_len={cfg.dataset.max_seq_length}): {len(chunks)}")
-
+    chunks = list(_chunks(_examples(cfg), tokenizer, cfg.dataset))
     if len(chunks) == 0:
         raise ValueError("Dataset produced 0 chunks. Check data and max_seq_length.")
 

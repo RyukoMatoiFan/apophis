@@ -16,6 +16,7 @@ else:
 class ModelConfig:
     name_or_path: str = ""
     dtype: str = "bfloat16"
+    trust_remote_code: bool = False
 
 
 @dataclass
@@ -37,6 +38,7 @@ class PrecisionConfig:
     mixed_precision: str = "bf16"
     fp32_params: bool = True
     gradient_checkpointing: bool = True
+    disable_fast_path: bool = False
 
 
 @dataclass
@@ -54,7 +56,12 @@ class DatasetConfig:
     text_field: str = "text"
     max_seq_length: int = 2048
     validation_split: float = 0.05
-    num_workers: int = 4
+    num_workers: int = 0
+    prompt_field: str | None = None
+    response_field: str | None = None
+    mask_prompt_loss: bool = False
+    packing: bool = True
+    use_seq_idx: bool = False
 
 
 @dataclass
@@ -122,11 +129,34 @@ def load_config(path: str | Path) -> TrainConfig:
         if section_name in raw:
             _apply_dict(section_obj, raw[section_name])
 
-    _validate(cfg)
+    validate_config(cfg)
     return cfg
 
 
-def _validate(cfg: TrainConfig) -> None:
+def validate_config(cfg: TrainConfig) -> None:
+    from .model import DTYPE_MAP
+
+    for section in (cfg.model, cfg.precision, cfg.dataset):
+        for key, value in vars(section).items():
+            if isinstance(getattr(type(section), key), bool) and type(value) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+    if not isinstance(cfg.model.dtype, str) or cfg.model.dtype not in DTYPE_MAP:
+        raise ValueError(f"Unknown model.dtype: {cfg.model.dtype}")
+    if (cfg.precision.mixed_precision == "fp16" and cfg.model.dtype in ("float16", "fp16")
+            and not cfg.precision.fp32_params):
+        raise ValueError("GradScaler cannot unscale fp16 gradients. Set precision.fp32_params = true")
+    for section, key in (
+        (cfg.logging, "logging_steps"), (cfg.evaluation, "eval_steps"),
+        (cfg.checkpointing, "save_steps"), (cfg.training, "warmup_steps"),
+        (cfg.checkpointing, "save_total_limit"), (cfg.dataset, "num_workers"),
+    ):
+        value = getattr(section, key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{key} must be an integer >= 0")
+    fields = (cfg.dataset.prompt_field, cfg.dataset.response_field)
+    if cfg.dataset.mask_prompt_loss or fields != (None, None):
+        if not all(isinstance(s, str) and s.strip() for s in fields):
+            raise ValueError("Set both dataset.prompt_field and dataset.response_field for SFT")
     if not cfg.model.name_or_path:
         raise ValueError("model.name_or_path is required")
     if not cfg.dataset.name_or_path:
@@ -149,5 +179,3 @@ def _validate(cfg: TrainConfig) -> None:
         raise ValueError("dataset.validation_split must be in [0, 1)")
     if cfg.dataset.max_seq_length < 1:
         raise ValueError("dataset.max_seq_length must be >= 1")
-    if cfg.checkpointing.save_total_limit < 0:
-        raise ValueError("checkpointing.save_total_limit must be >= 0")

@@ -1,5 +1,7 @@
 [model]
-name_or_path = "state-spaces/mamba2-2.7b"
+trust_remote_code = false
+# HF-format weights with model_type = "mamba2" are required.
+name_or_path = "AntonV/mamba2-2.7b-hf"
 dtype = "bfloat16"
 
 [training]
@@ -15,6 +17,7 @@ lr_scheduler = "cosine"
 seed = 42
 
 [precision]
+disable_fast_path = false
 mixed_precision = "bf16"
 fp32_params = true
 gradient_checkpointing = true

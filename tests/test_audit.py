@@ -2,12 +2,15 @@ import json
 import math
 import tempfile
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
 
-from apophis.audit import _delta_frobenius_norm, audit_adapter, build_parser
+from apophis.audit import _delta_frobenius_norm, audit_adapter, build_parser, compare_base_and_adapter
 
 
 class AuditTests(unittest.TestCase):
@@ -60,6 +63,43 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report["summary"]["status"], "warning")
         self.assertEqual(report["summary"]["dead_updates"], 1)
         self.assertEqual(report["summary"]["missing_targets"], ["x_proj"])
+
+    def test_bamba_selectors_and_auxiliary_tensors(self):
+        for selector in ("all-linear", r".*in_proj", ["mamba.in_proj"]):
+            path = self._adapter(target_modules=selector)
+            prefix = "model.layers.2.mamba.in_proj"
+            save_file({
+                prefix + ".lora_A.weight": torch.ones(2, 8192),
+                prefix + ".lora_B.weight": torch.eye(2),
+                prefix + ".lora_B.bias": torch.ones(2),
+                prefix + ".lora_magnitude_vector": torch.ones(2),
+            }, path / "adapter_model.safetensors")
+            report = audit_adapter(path)
+            self.assertEqual(report["summary"]["groups"], {"ssm": 1})
+            self.assertEqual(report["warnings"], [])
+            self.assertEqual(report["modules"][0]["effective_rank_upper_bound"], 1)
+
+    def test_non_finite_skips_svd_and_is_json_safe(self):
+        for value in (float("nan"), float("inf")):
+            path = self._adapter(b=torch.full((2, 2), value))
+            with patch("torch.linalg.svdvals", side_effect=AssertionError):
+                report = audit_adapter(path)
+            self.assertIn("non_finite_weights", report["warnings"][0])
+            self.assertEqual(report["summary"]["status"], "warning")
+            json.dumps(report, allow_nan=False)
+
+    def test_token_weighted_comparison(self):
+        tokenizer = Mock(side_effect=[{"input_ids": torch.ones(1, n, dtype=torch.long)}
+                                      for n in (2, 4)])
+        model = Mock(side_effect=[SimpleNamespace(loss=torch.tensor(loss))
+                                  for loss in (1., 0., 3., 2.)])
+        model.disable_adapter.return_value = nullcontext()
+        with patch("apophis.audit.load_for_inference", return_value=(model, tokenizer)):
+            result = compare_base_and_adapter(self._adapter(), ["one", "two"], device="cpu")
+        self.assertAlmostEqual(result["base_perplexity"], math.exp(2.5))
+        self.assertAlmostEqual(result["mean_adapter_loss"], 1.5)
+        self.assertFalse(tokenizer.call_args.kwargs["return_token_type_ids"])
+        self.assertFalse(model.call_args.kwargs["use_cache"])
 
     def test_audit_cli_defaults_to_static_analysis(self):
         args = build_parser().parse_args(["--adapter", "adapter"])

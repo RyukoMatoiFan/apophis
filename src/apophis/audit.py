@@ -10,11 +10,9 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from peft import PeftModel
-from safetensors.torch import load_file
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .model import DTYPE_MAP
+from .evaluation import perplexity_from_loss
+from .model import DTYPE_MAP, load_for_inference, resolve_device
 
 _PAIR_MARKERS = (
     (".lora_A.weight", ".lora_B.weight", "linear"),
@@ -26,6 +24,8 @@ _LAYER_PATTERN = re.compile(r"(?:^|\.)layers?\.(\d+)(?:\.|$)")
 def _load_adapter_state(adapter_dir: Path) -> dict[str, torch.Tensor]:
     safe_path = adapter_dir / "adapter_model.safetensors"
     if safe_path.exists():
+        from safetensors.torch import load_file
+
         return load_file(str(safe_path), device="cpu")
     bin_path = adapter_dir / "adapter_model.bin"
     if bin_path.exists():
@@ -47,7 +47,7 @@ def _classify_module(name: str) -> str:
     lowered = name.lower()
     if "embedding" in lowered or "embed_tokens" in lowered:
         return "embedding"
-    if ".mixer." in lowered or ".ssm." in lowered:
+    if ".mixer." in lowered or ".ssm." in lowered or ".mamba." in lowered:
         return "ssm"
     if ".attention." in lowered or ".self_attn." in lowered:
         return "attention"
@@ -75,6 +75,17 @@ def _adapter_scale(config: dict[str, Any]) -> float:
     return alpha / denominator
 
 
+def _rank(matrix: torch.Tensor) -> int:
+    matrix = matrix.float()
+    if matrix.shape[0] < matrix.shape[1]:
+        matrix = matrix.T
+    values = torch.linalg.svdvals(matrix)
+    if not values.numel():
+        return 0
+    tolerance = values[0] * max(matrix.shape) * torch.finfo(values.dtype).eps
+    return int((values > tolerance).sum().item())
+
+
 def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
     """Inspect adapter coverage and low-rank update health."""
     adapter_dir = Path(adapter_path)
@@ -84,6 +95,8 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
     modules: list[dict[str, Any]] = []
     paired_keys: set[str] = set()
 
+    non_finite = sorted(key for key, value in state.items()
+                        if "lora_" in key and not torch.isfinite(value).all())
     for key, a in sorted(state.items()):
         for a_marker, b_marker, pair_type in _PAIR_MARKERS:
             if not key.endswith(a_marker):
@@ -95,8 +108,7 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
             b = state[b_key]
             paired_keys.update((key, b_key))
             layer_match = _LAYER_PATTERN.search(prefix)
-            rank_a = int(torch.linalg.matrix_rank(a.float()).item())
-            rank_b = int(torch.linalg.matrix_rank(b.float()).item())
+            finite = key not in non_finite and b_key not in non_finite
             modules.append(
                 {
                     "name": prefix,
@@ -104,33 +116,35 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
                     "group": _classify_module(prefix),
                     "layer": int(layer_match.group(1)) if layer_match else None,
                     "rank": int(a.shape[0]),
-                    "effective_rank_upper_bound": min(rank_a, rank_b),
+                    "effective_rank_upper_bound": min(_rank(a), _rank(b)) if finite else None,
                     "a_shape": list(a.shape),
                     "b_shape": list(b.shape),
-                    "a_l2": float(torch.linalg.vector_norm(a.float()).item()),
-                    "b_l2": float(torch.linalg.vector_norm(b.float()).item()),
+                    "a_l2": float(torch.linalg.vector_norm(a.float()).item()) if finite else None,
+                    "b_l2": float(torch.linalg.vector_norm(b.float()).item()) if finite else None,
                     "b_nonzero_fraction": (
                         float(torch.count_nonzero(b).item() / b.numel()) if b.numel() else 0.0
                     ),
-                    "delta_frobenius": _delta_frobenius_norm(a, b, scale),
+                    "delta_frobenius": _delta_frobenius_norm(a, b, scale) if finite else None,
                 }
             )
 
-    target_modules = sorted(config.get("target_modules") or [])
-    seen_targets = sorted(
-        {
-            module["name"].rsplit(".", 1)[-1]
-            for module in modules
-        }
-    )
-    missing_targets = sorted(set(target_modules) - set(seen_targets))
+    targets = config.get("target_modules") or []
+    # PEFT string selectors are regular expressions or the all-linear shorthand.
+    if isinstance(targets, str):
+        missing_targets = [] if modules else [targets]
+    else:
+        missing_targets = sorted(
+            target for target in targets
+            if not any(("." + m["name"]).endswith("." + target) for m in modules)
+        )
     dead_modules = [
         module["name"]
         for module in modules
         if module["delta_frobenius"] == 0.0
     ]
     unpaired_adapter_tensors = sorted(
-        key for key in state if "lora_" in key and key not in paired_keys
+        key for key in state if key not in paired_keys
+        and any(key.endswith((a, b)) for a, b, _ in _PAIR_MARKERS)
     )
     groups: dict[str, int] = {}
     layers: set[int] = set()
@@ -140,6 +154,8 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
             layers.add(module["layer"])
 
     warnings = []
+    if non_finite:
+        warnings.append(f"non_finite_weights: {non_finite}")
     if missing_targets:
         warnings.append(f"Configured targets without saved pairs: {missing_targets}")
     if dead_modules:
@@ -150,7 +166,8 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
         warnings.append("No LoRA matrix pairs found")
 
     total_delta = math.sqrt(
-        sum(module["delta_frobenius"] ** 2 for module in modules)
+        sum(module["delta_frobenius"] ** 2 for module in modules
+            if module["delta_frobenius"] is not None)
     )
     return {
         "adapter": str(adapter_dir),
@@ -166,6 +183,7 @@ def audit_adapter(adapter_path: str | Path) -> dict[str, Any]:
             "groups": groups,
             "total_delta_frobenius": total_delta,
             "dead_updates": len(dead_modules),
+            "non_finite_weights": non_finite,
             "missing_targets": missing_targets,
             "unpaired_tensors": len(unpaired_adapter_tensors),
         },
@@ -182,6 +200,8 @@ def compare_base_and_adapter(
     dtype: str = "bfloat16",
     device: str = "auto",
     max_length: int = 512,
+    device_map: str | None = None,
+    trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     """Compare base and adapted next-token loss on the same texts."""
     if not texts:
@@ -192,25 +212,18 @@ def compare_base_and_adapter(
     if not base_name:
         raise ValueError("Base model is not recorded; pass --base-model")
 
-    resolved_device = torch.device(
-        "cuda" if device == "auto" and torch.cuda.is_available()
-        else "cpu" if device == "auto"
-        else device
-    )
-    if resolved_device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available")
+    resolved_device = resolve_device(device_map or device)
     resolved_dtype = DTYPE_MAP[dtype]
     if resolved_device.type == "cpu" and resolved_dtype == torch.float16:
         resolved_dtype = torch.float32
 
-    tokenizer = AutoTokenizer.from_pretrained(base_name, trust_remote_code=True)
-    base = AutoModelForCausalLM.from_pretrained(
-        base_name,
-        torch_dtype=resolved_dtype,
-        trust_remote_code=True,
+    model, tokenizer = load_for_inference(
+        base_name, str(adapter_dir), resolved_dtype, device_map, trust_remote_code
     )
-    model = PeftModel.from_pretrained(base, str(adapter_dir))
-    model.to(resolved_device)
+    if device_map:
+        resolved_device = model.get_input_embeddings().weight.device
+    else:
+        model.to(resolved_device)
     model.eval()
 
     samples = []
@@ -218,6 +231,7 @@ def compare_base_and_adapter(
         encoded = tokenizer(
             text,
             return_tensors="pt",
+            return_token_type_ids=False,
             truncation=True,
             max_length=max_length,
         )
@@ -229,8 +243,8 @@ def compare_base_and_adapter(
             )
         with torch.inference_mode():
             with model.disable_adapter():
-                base_loss = float(model(**encoded, labels=labels).loss.item())
-            adapter_loss = float(model(**encoded, labels=labels).loss.item())
+                base_loss = float(model(**encoded, labels=labels, use_cache=False).loss.item())
+            adapter_loss = float(model(**encoded, labels=labels, use_cache=False).loss.item())
         samples.append(
             {
                 "characters": len(text),
@@ -241,8 +255,14 @@ def compare_base_and_adapter(
             }
         )
 
-    mean_base = sum(sample["base_loss"] for sample in samples) / len(samples)
-    mean_adapter = sum(sample["adapter_loss"] for sample in samples) / len(samples)
+    # Causal LM loss shifts labels by one token per independent sequence.
+    total = sum(sample["tokens"] - 1 for sample in samples)
+
+    def weighted_mean(key):
+        return sum(sample[key] * (sample["tokens"] - 1) for sample in samples) / total
+
+    mean_base = weighted_mean("base_loss")
+    mean_adapter = weighted_mean("adapter_loss")
     return {
         "samples": len(samples),
         "mean_base_loss": mean_base,
@@ -251,8 +271,8 @@ def compare_base_and_adapter(
         "adapter_win_rate": sum(
             sample["adapter_loss"] < sample["base_loss"] for sample in samples
         ) / len(samples),
-        "base_perplexity": math.exp(min(mean_base, 80.0)),
-        "adapter_perplexity": math.exp(min(mean_adapter, 80.0)),
+        "base_perplexity": perplexity_from_loss(mean_base),
+        "adapter_perplexity": perplexity_from_loss(mean_adapter),
         "details": samples,
     }
 
@@ -266,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional UTF-8 file with one evaluation text per non-empty line",
     )
     parser.add_argument("--base-model", help="Override the adapter's recorded base model")
+    parser.add_argument("--device-map", help="Transformers device map, e.g. auto, cpu or cuda")
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--dtype", choices=sorted(DTYPE_MAP), default="bfloat16")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--max-length", type=int, default=512)
@@ -292,6 +314,8 @@ def main() -> None:
             dtype=args.dtype,
             device=args.device,
             max_length=args.max_length,
+            device_map=args.device_map,
+            trust_remote_code=args.trust_remote_code,
         )
 
     summary = report["summary"]

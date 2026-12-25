@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 import torch
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .model import DTYPE_MAP
+from .model import DTYPE_MAP, load_for_inference, resolve_device as _resolve_device
 from .utils import set_seed
 
 
@@ -24,6 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=50)
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
+    parser.add_argument("--device-map", help="Transformers device map, e.g. auto, cpu or cuda")
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--dtype", choices=sorted(DTYPE_MAP), default="bfloat16")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--seed", type=int, default=42)
@@ -33,15 +34,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_device(value: str) -> torch.device:
-    if value == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device(value)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available")
-    return device
-
-
 def main() -> None:
     args = build_parser().parse_args()
     if args.max_new_tokens < 1:
@@ -49,30 +41,31 @@ def main() -> None:
     if not args.greedy and args.temperature <= 0:
         raise ValueError("--temperature must be positive when sampling")
 
-    set_seed(args.seed)
-    device = _resolve_device(args.device)
-    dtype = DTYPE_MAP[args.dtype]
-    if device.type == "cpu" and dtype == torch.float16:
-        dtype = torch.float32
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        torch_dtype=dtype,
-        trust_remote_code=True,
-    )
-    if args.adapter:
-        model = PeftModel.from_pretrained(model, args.adapter)
-    model.to(device)
-    model.eval()
-
     if args.prompt_file:
         with open(args.prompt_file, encoding="utf-8") as file:
             prompt = file.read()
     else:
         prompt = args.prompt
 
-    encoded = tokenizer(prompt, return_tensors="pt")
+    if not prompt.strip():
+        raise ValueError("Prompt must not be empty")
+    set_seed(args.seed)
+    device = _resolve_device(args.device_map or args.device)
+    dtype = DTYPE_MAP[args.dtype]
+    if device.type == "cpu" and dtype == torch.float16:
+        dtype = torch.float32
+
+    model, tokenizer = load_for_inference(
+        args.model, args.adapter, dtype, args.device_map, args.trust_remote_code
+    )
+    if args.device_map:
+        device = model.get_input_embeddings().weight.device
+    else:
+        model.to(device)
+    model.eval()
+    encoded = tokenizer(prompt, return_tensors="pt", return_token_type_ids=False)
+    if not encoded["input_ids"].numel():
+        raise ValueError("Prompt produced no tokens")
     encoded = {key: value.to(device) for key, value in encoded.items()}
     pad_token_id = tokenizer.pad_token_id
     if pad_token_id is None:
@@ -92,7 +85,12 @@ def main() -> None:
 
     with torch.inference_mode():
         output = model.generate(**encoded, **generation)
-    print(tokenizer.decode(output[0], skip_special_tokens=True))
+    text = tokenizer.decode(output[0], skip_special_tokens=True)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(text.encode(encoding, errors="backslashreplace").decode(encoding))
 
 
 if __name__ == "__main__":

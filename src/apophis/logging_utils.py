@@ -47,12 +47,12 @@ class TrainLogger:
                 self._tb_writer.add_scalar(k, v, step)
 
     def close(self) -> None:
-        if self._wandb_run is not None:
-            import wandb
-            wandb.finish()
-
-        if self._tb_writer is not None:
-            self._tb_writer.close()
+        try:
+            if self._wandb_run is not None:
+                self._wandb_run.finish()
+        finally:
+            if self._tb_writer is not None:
+                self._tb_writer.close()
 
     @staticmethod
     def _flatten_config(cfg: TrainConfig) -> dict:

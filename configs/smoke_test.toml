@@ -1,4 +1,5 @@
 [model]
+trust_remote_code = false
 name_or_path = "state-spaces/mamba-130m-hf"
 dtype = "float32"
 
@@ -15,6 +16,7 @@ lr_scheduler = "cosine"
 seed = 42
 
 [precision]
+disable_fast_path = false
 mixed_precision = "no"
 fp32_params = false
 gradient_checkpointing = false

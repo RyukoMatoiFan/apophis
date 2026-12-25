@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 
 import torch
 
 from .config import TrainConfig
+
+
+def _save_weights(model, tokenizer, directory, is_lora):
+    if is_lora:
+        save_embeddings = True if getattr(model, "save_resized_embeddings", False) else "auto"
+        model.save_pretrained(str(directory), save_embedding_layers=save_embeddings)
+    else:
+        model.save_pretrained(str(directory), safe_serialization=True)
+    if tokenizer is not None:
+        tokenizer.save_pretrained(str(directory))
 
 
 def save_checkpoint(
@@ -20,17 +31,17 @@ def save_checkpoint(
     global_step: int,
     cfg: TrainConfig,
     is_lora: bool,
+    tokenizer=None,
+    scaler=None,
 ) -> Path:
     """Save a training checkpoint."""
     output_dir = Path(cfg.checkpointing.output_dir)
     ckpt_dir = output_dir / f"checkpoint-{global_step}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_lora:
-        # PEFT handles LoRA adapter saving
-        model.save_pretrained(str(ckpt_dir))
-    else:
-        model.save_pretrained(str(ckpt_dir), safe_serialization=True)
+    _save_weights(model, tokenizer, ckpt_dir, is_lora)
+    if scaler is not None and scaler.is_enabled():
+        torch.save(scaler.state_dict(), ckpt_dir / "scaler.pt")
 
     # Save optimizer and scheduler state
     torch.save(optimizer.state_dict(), str(ckpt_dir / "optimizer.pt"))
@@ -43,7 +54,7 @@ def save_checkpoint(
         "next_batch_index": next_batch_index,
         "global_step": global_step,
     }
-    with open(ckpt_dir / "training_state.json", "w") as f:
+    with open(ckpt_dir / "training_state.json", "w", encoding="utf-8") as f:
         json.dump(train_state, f)
 
     print(f"Checkpoint saved: {ckpt_dir}")
@@ -60,7 +71,7 @@ def _rotate_checkpoints(output_dir: Path, save_total_limit: int) -> None:
         return
 
     ckpt_dirs = sorted(
-        [d for d in output_dir.iterdir() if d.is_dir() and d.name.startswith("checkpoint-")],
+        [d for d in output_dir.iterdir() if d.is_dir() and re.fullmatch(r"checkpoint-(\d+)", d.name)],
         key=lambda d: int(d.name.split("-")[1]),
     )
 
@@ -77,6 +88,7 @@ def load_checkpoint(
     resume_path: str,
     is_lora: bool,
     load_model_weights: bool = True,
+    scaler=None,
 ) -> tuple[int, int, int]:
     """Resume state. Returns (epoch, next_batch_index, global_step)."""
     ckpt_dir = Path(resume_path)
@@ -93,17 +105,15 @@ def load_checkpoint(
         from accelerate import load_checkpoint_in_model
         load_checkpoint_in_model(model, str(ckpt_dir))
 
-    opt_path = ckpt_dir / "optimizer.pt"
-    if opt_path.exists():
-        optimizer.load_state_dict(torch.load(str(opt_path), weights_only=True))
-
-    sched_path = ckpt_dir / "scheduler.pt"
-    if sched_path.exists() and scheduler is not None:
-        scheduler.load_state_dict(torch.load(str(sched_path), weights_only=True))
+    for filename, component in (("optimizer.pt", optimizer), ("scheduler.pt", scheduler),
+                                ("scaler.pt", scaler if scaler and scaler.is_enabled() else None)):
+        path = ckpt_dir / filename
+        if component is not None and path.exists():
+            component.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
 
     state_path = ckpt_dir / "training_state.json"
     if state_path.exists():
-        with open(state_path, "r") as f:
+        with open(state_path, "r", encoding="utf-8") as f:
             state = json.load(f)
         next_batch = state.get("next_batch_index", 0)
         print(
@@ -126,11 +136,6 @@ def save_final(
     output_dir = Path(cfg.checkpointing.output_dir) / "checkpoint-final"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if is_lora:
-        model.save_pretrained(str(output_dir))
-    else:
-        model.save_pretrained(str(output_dir), safe_serialization=True)
-
-    tokenizer.save_pretrained(str(output_dir))
+    _save_weights(model, tokenizer, output_dir, is_lora)
     print(f"Final model saved: {output_dir}")
     return output_dir
